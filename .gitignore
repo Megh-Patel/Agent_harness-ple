@@ -6,3 +6,7 @@ __pycache__/
 *.pyc
 runs/
 node_modules/
+reading.csv
+problem.txt
+plan.json
+project_state.json
