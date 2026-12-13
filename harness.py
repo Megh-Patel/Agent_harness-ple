@@ -40,6 +40,8 @@ import shutil
 import subprocess
 import tempfile
 from typing import Any
+import shlex
+import uuid
 
 import taskbridge
 
@@ -253,80 +255,193 @@ class Run:
 
 
 async def solve(session: taskbridge.Session) -> str:
-  """Runs Pi on a single task and returns the final response.
+    """Runs a state-driven Pi agent on a single PLE task."""
 
-  Creates an isolated temporary agent home, configures tools and MCP servers to
-  communicate through `taskbridge.Relay`, and feeds the task instruction on
-  standard input.
+    # Remote temporary directory inside the PLE task container.
+    state_dir = f"/tmp/ple-agent-{uuid.uuid4().hex}"
+    state_path = f"{state_dir}/project_state.json"
+    scripts_dir = f"{state_dir}/scripts"
 
-  Args:
-    session: Active task session.
+    try:
+        # --------------------------------------------------
+        # 1. Initialize remote working directory
+        # --------------------------------------------------
+        result = await session.exec(
+            f"mkdir -p {shlex.quote(scripts_dir)}",
+            timeout_sec=10,
+        )
 
-  Returns:
-    The final message produced by Pi.
+        if result["exit_code"] != 0:
+          raise RuntimeError(
+            "Failed to initialize remote agent directory"
+          )
 
-  Raises:
-    RuntimeError: If Pi exits before the model produces any assistant reply.
-  """
-  with tempfile.TemporaryDirectory(
-      prefix="pi-",
-      dir=os.environ.get("HOME") or None,
-      ignore_cleanup_errors=True,
-  ) as scratch:
-    agent_dir, work = (
-        pathlib.Path(scratch) / "agent",
-        pathlib.Path(scratch) / "work",
-    )
-    agent_dir.mkdir()
-    work.mkdir()
-    async with taskbridge.Relay(session) as relay:
-      env = relay.env()
-      env.update(
-          PI_CODING_AGENT_DIR=str(agent_dir),
-          PI_OFFLINE="1",
-          PI_SKIP_VERSION_CHECK="1",
-          PI_TELEMETRY="0",
-          NODE_NO_WARNINGS="1",
-          TASK_WORKDIR=session.workdir,
-      )
-      name, model = await asyncio.to_thread(
-          configure, agent_dir, relay, session, env
-      )
-      argv = [
-          PI,
-          "--print",
-          "--mode",
-          "json",
-          "--no-session",
-          "-nc",
-          "-ns",
-          "-np",
-          "-na",
-          "-e",
-          str(HERE / "task-tools.ts"),
-          "--provider",
-          name,
-          "--model",
-          model,
-          "--thinking",
-          THINKING,
-          "--append-system-prompt",
-          note(session),
-      ]
-      run = Run(session, model)
-      done = await taskbridge.run_process(
-          argv,
-          session,
-          env=env,
-          cwd=str(work),
-          on_line=run.on_line,
-          stdin=session.instruction.encode(),
-          stop_before_sec=STOP_BEFORE_SEC,
-          log_prefix="pi: ",
-      )
-  if not run.replies:
-    raise RuntimeError(
-        f"pi exited with {done.code} before the model answered:"
-        f" {done.stderr[-2000:]}"
-    )
-  return session.final_message or "(pi stopped without a final message)"
+        # --------------------------------------------------
+        # 2. Initialize structured project state
+        # --------------------------------------------------
+        initial_state = {
+            "workspace_dir": session.workdir,
+            "phase": "understanding",
+            "objective": "",
+            "requirements": [],
+            "constraints": [],
+            "deliverables": [],
+            "files": [],
+            "findings": {},
+            "plan": [],
+            "completed_steps": [],
+            "errors": [],
+            "verification": {
+                "passed": False,
+                "checks": [],
+            },
+        }
+
+        await session.write_file(
+            state_path,
+            json.dumps(initial_state, indent=2),
+        )
+
+        # --------------------------------------------------
+        # 3. Load custom agent workflow
+        # --------------------------------------------------
+        workflow = (HERE / "agent_prompt.md").read_text(
+            encoding="utf-8"
+        )
+
+        custom_prompt = f"""
+{workflow}
+
+## Runtime environment
+
+Task workspace: {session.workdir}
+Temporary agent directory: {state_dir}
+Project state file: {state_path}
+Temporary scripts directory: {scripts_dir}
+
+Use the existing project state file throughout execution.
+
+Store internal working files and generated inspection
+scripts inside the temporary agent directory.
+
+Save requested deliverables at the locations specified
+in the original task instruction.
+
+The harness will remove the temporary agent directory
+after execution.
+"""
+
+        system_prompt = (
+            note(session) + "\n\n" + custom_prompt
+        )
+
+        # --------------------------------------------------
+        # 4. Initialize local Pi environment
+        # --------------------------------------------------
+        with tempfile.TemporaryDirectory(
+            prefix="pi-",
+            dir=os.environ.get("HOME") or None,
+            ignore_cleanup_errors=True,
+        ) as scratch:
+
+            agent_dir, work = (
+                pathlib.Path(scratch) / "agent",
+                pathlib.Path(scratch) / "work",
+            )
+
+            agent_dir.mkdir()
+            work.mkdir()
+
+            async with taskbridge.Relay(session) as relay:
+
+                env = relay.env()
+
+                env.update(
+                    PI_CODING_AGENT_DIR=str(agent_dir),
+                    PI_OFFLINE="1",
+                    PI_SKIP_VERSION_CHECK="1",
+                    PI_TELEMETRY="0",
+                    NODE_NO_WARNINGS="1",
+                    TASK_WORKDIR=session.workdir,
+                )
+
+                name, model = await asyncio.to_thread(
+                    configure,
+                    agent_dir,
+                    relay,
+                    session,
+                    env,
+                )
+
+                # ------------------------------------------
+                # 5. Configure Pi
+                # ------------------------------------------
+                argv = [
+                    PI,
+                    "--print",
+                    "--mode",
+                    "json",
+                    "--no-session",
+                    "-nc",
+                    "-ns",
+                    "-np",
+                    "-na",
+                    "-e",
+                    str(HERE / "task-tools.ts"),
+                    "--provider",
+                    name,
+                    "--model",
+                    model,
+                    "--thinking",
+                    THINKING,
+                    "--append-system-prompt",
+                    system_prompt,
+                ]
+
+                run = Run(session, model)
+
+                # ------------------------------------------
+                # 6. Execute Pi
+                # ------------------------------------------
+                done = await taskbridge.run_process(
+                    argv,
+                    session,
+                    env=env,
+                    cwd=str(work),
+                    on_line=run.on_line,
+                    stdin=session.instruction.encode(),
+                    stop_before_sec=max(
+                        STOP_BEFORE_SEC, 20
+                    ),
+                    log_prefix="pi: ",
+                )
+
+        # --------------------------------------------------
+        # 7. Return final response
+        # --------------------------------------------------
+        if not run.replies:
+            raise RuntimeError(
+                f"pi exited with {done.code} "
+                "before the model answered"
+            )
+
+        return (
+            session.final_message
+            or "(pi stopped without a final message)"
+        )
+
+    finally:
+        try:
+            result = await session.exec(
+              f"rm -rf -- {shlex.quote(state_dir)}",
+              timeout_sec=10,
+            )
+
+            if result["exit_code"] != 0:
+                print("Warning: remote agent cleanup failed")
+
+        except Exception as exc:
+            print(
+                "Warning: remote agent cleanup failed:",
+                type(exc).__name__,
+            )
