@@ -46,6 +46,14 @@ import uuid
 import taskbridge
 
 HERE = pathlib.Path(__file__).resolve().parent
+
+WORKFLOW_SCRIPTS = (
+    "preprocessor.py",
+    "state_manager.py",
+    "plan_manager.py",
+    "verifier.py",
+)
+
 # npm ci, from package-lock.json
 PI = shutil.which("pi") or str(HERE / "node_modules" / ".bin" / "pi")
 # pi's --thinking level: off, minimal, low, medium, high, xhigh or max
@@ -235,10 +243,10 @@ class Run:
       )
     elif kind == "tool_execution_start":
       await self.session.log(
-          f"pi: {event.get('toolName')} {json.dumps(event.get('args'))[:300]}"
+          f"pi: tool started: {event.get('toolName')}"
       )
     elif kind in ("auto_retry_start", "compaction_start"):
-      await self.session.log(f"pi: {kind} {json.dumps(event)[:300]}")
+      await self.session.log(f"pi: {kind}")
 
   async def on_line(self, line: bytes) -> None:
     """Parses a raw stdout line from Pi as JSON and forwards it to `on_event`.
@@ -255,12 +263,15 @@ class Run:
 
 
 async def solve(session: taskbridge.Session) -> str:
-    """Runs a state-driven Pi agent on a single PLE task."""
+    """Runs a hybrid state-driven Pi agent on a single PLE task."""
 
     # Remote temporary directory inside the PLE task container.
     state_dir = f"/tmp/ple-agent-{uuid.uuid4().hex}"
     state_path = f"{state_dir}/project_state.json"
     scripts_dir = f"{state_dir}/scripts"
+
+    quoted_dir = shlex.quote(state_dir)
+    quoted_state = shlex.quote(state_path)
 
     try:
         # --------------------------------------------------
@@ -272,38 +283,63 @@ async def solve(session: taskbridge.Session) -> str:
         )
 
         if result["exit_code"] != 0:
-          raise RuntimeError(
-            "Failed to initialize remote agent directory"
-          )
+            raise RuntimeError(
+                "Failed to initialize remote agent directory"
+            )
 
         # --------------------------------------------------
-        # 2. Initialize structured project state
+        # 2. Transfer supporting workflow scripts
         # --------------------------------------------------
-        initial_state = {
-            "workspace_dir": session.workdir,
-            "phase": "understanding",
-            "objective": "",
-            "requirements": [],
-            "constraints": [],
-            "deliverables": [],
-            "files": [],
-            "findings": {},
-            "plan": [],
-            "completed_steps": [],
-            "errors": [],
-            "verification": {
-                "passed": False,
-                "checks": [],
-            },
-        }
+        for filename in WORKFLOW_SCRIPTS:
+            local_path = HERE / filename
+            remote_path = f"{state_dir}/{filename}"
 
-        await session.write_file(
-            state_path,
-            json.dumps(initial_state, indent=2),
+            if not local_path.is_file():
+                raise FileNotFoundError(
+                    f"Missing workflow script: {filename}"
+                )
+
+            await session.write_file(
+                remote_path,
+                local_path.read_bytes(),
+            )
+
+        # --------------------------------------------------
+        # 3. Initialize managed project state
+        # --------------------------------------------------
+        result = await session.exec(
+            f"cd {quoted_dir} && "
+            f"python3 state_manager.py {quoted_state} init",
+            timeout_sec=15,
         )
 
+        if result["exit_code"] != 0:
+            raise RuntimeError(
+                "Failed to initialize managed project state"
+            )
+
         # --------------------------------------------------
-        # 3. Load custom agent workflow
+        # 4. Discover task environment capabilities
+        # --------------------------------------------------
+        result = await session.exec(
+            f"cd {quoted_dir} && "
+            "python3 -c "
+            + shlex.quote(
+                "from preprocessor import "
+                "discover_capabilities, save; "
+                "save('capabilities.json', "
+                "discover_capabilities())"
+            ),
+            timeout_sec=15,
+        )
+
+        if result["exit_code"] != 0:
+            await session.log(
+                "workflow: initial capability discovery failed"
+            )
+
+        # --------------------------------------------------
+        # 5. Load custom agent workflow
         # --------------------------------------------------
         workflow = (HERE / "agent_prompt.md").read_text(
             encoding="utf-8"
@@ -312,23 +348,91 @@ async def solve(session: taskbridge.Session) -> str:
         custom_prompt = f"""
 {workflow}
 
-## Runtime environment
+## Runtime Environment
 
 Task workspace: {session.workdir}
-Temporary agent directory: {state_dir}
-Project state file: {state_path}
-Temporary scripts directory: {scripts_dir}
+Assigned scratch directory: {state_dir}
 
-Use the existing project state file throughout execution.
+Available workflow scripts:
 
-Store internal working files and generated inspection
-scripts inside the temporary agent directory.
+- {state_dir}/preprocessor.py
+- {state_dir}/state_manager.py
+- {state_dir}/plan_manager.py
+- {state_dir}/verifier.py
+
+Managed working files:
+
+- Project state: {state_path}
+- Capabilities: {state_dir}/capabilities.json
+- File inventory: {state_dir}/file_inventory.json
+- Extracted data: {state_dir}/extracted_data/
+- Execution plan: {state_dir}/plan.json
+- Plan draft: {state_dir}/plan_draft.json
+- Verification report: {state_dir}/verification.json
+- Task requirements: {state_dir}/task_requirements.json
+- Temporary scripts: {scripts_dir}
+
+## Initialization Status
+
+The harness has already transferred the workflow scripts
+and initialized the managed project state.
+
+Do not initialize project_state.json again.
+
+The harness has attempted initial capability discovery.
+If capabilities.json is missing, regenerate it through
+preprocessing.
+
+Source preprocessing has not yet been performed because
+the authorized source directory depends on the task.
+
+After understanding the original task, identify the
+authorized source directory and run:
+
+python3 {state_dir}/preprocessor.py SOURCE_ROOT {state_dir}
+
+Replace SOURCE_ROOT with the actual authorized source
+directory. Quote paths containing spaces.
+
+Do not blindly scan the entire task container or unrelated
+application infrastructure.
+
+If inputs are distributed across unrelated directories,
+use targeted inspection rather than scanning a broad
+common ancestor.
+
+For workflow commands using relative paths, first change
+to the assigned scratch directory.
+
+For example:
+
+cd {state_dir} && python3 state_manager.py project_state.json validate
+
+Use absolute paths for original source files and required
+deliverables.
+
+## Critical Execution Rules
+
+1. Store important facts using the state manager.
+2. Verify critical inputs before dependent calculations.
+3. Declare required and produced facts in the DAG.
+4. Execute ready steps using the plan manager.
+5. Use deterministic code for numerical computations.
+6. Correct invalid facts and recompute affected results.
+7. Verify final deliverables against the original task.
+
+Do not modify managed state or plan files directly.
+
+Keep internal working files inside the scratch directory.
 
 Save requested deliverables at the locations specified
-in the original task instruction.
+in the original task instruction, not inside scratch.
 
-The harness will remove the temporary agent directory
-after execution.
+The harness will remove the scratch directory after
+execution.
+
+The original task takes priority over workflow
+administration. Adapt the workflow to task complexity.
 """
 
         system_prompt = (
@@ -336,7 +440,7 @@ after execution.
         )
 
         # --------------------------------------------------
-        # 4. Initialize local Pi environment
+        # 6. Initialize local Pi environment
         # --------------------------------------------------
         with tempfile.TemporaryDirectory(
             prefix="pi-",
@@ -374,7 +478,7 @@ after execution.
                 )
 
                 # ------------------------------------------
-                # 5. Configure Pi
+                # 7. Configure Pi
                 # ------------------------------------------
                 argv = [
                     PI,
@@ -401,7 +505,7 @@ after execution.
                 run = Run(session, model)
 
                 # ------------------------------------------
-                # 6. Execute Pi
+                # 8. Execute Pi
                 # ------------------------------------------
                 done = await taskbridge.run_process(
                     argv,
@@ -417,7 +521,7 @@ after execution.
                 )
 
         # --------------------------------------------------
-        # 7. Return final response
+        # 9. Confirm that Pi produced a response
         # --------------------------------------------------
         if not run.replies:
             raise RuntimeError(
@@ -425,20 +529,151 @@ after execution.
                 "before the model answered"
             )
 
-        return (
+        # --------------------------------------------------
+        # 10. Final structural validation
+        # --------------------------------------------------
+        validation_warnings = []
+
+        try:
+            left = session.time_left()
+
+            # Reserve time for cleanup.
+            if left is None or left > 25:
+
+                result = await session.exec(
+                    f"cd {quoted_dir} && "
+                    "python3 state_manager.py "
+                    "project_state.json validate",
+                    timeout_sec=10,
+                )
+
+                if result["exit_code"] != 0:
+                    validation_warnings.append(
+                        "Project state validation failed"
+                    )
+
+            left = session.time_left()
+
+            if left is None or left > 25:
+
+                # Validate and synchronize the DAG, if one
+                # was created for this task.
+                check_code = """
+from pathlib import Path
+from plan_manager import read, validate, sync
+from state_manager import load
+from preprocessor import save
+
+path = Path("plan.json")
+
+if path.exists():
+    plan = read(path)
+    steps = validate(plan)
+    facts = load("project_state.json")["facts"]
+
+    sync(steps, facts)
+    save(path, plan)
+
+    if not all(
+        step["status"] == "completed"
+        for step in steps.values()
+    ):
+        raise SystemExit(1)
+"""
+
+                result = await session.exec(
+                    f"cd {quoted_dir} && "
+                    f"python3 -c {shlex.quote(check_code)}",
+                    timeout_sec=10,
+                )
+
+                if result["exit_code"] != 0:
+                    validation_warnings.append(
+                        "Execution plan incomplete or invalid"
+                    )
+
+            left = session.time_left()
+
+            if left is None or left > 25:
+
+                # Inspect the latest verification report.
+                # This is not a fresh verification run.
+                check_code = """
+import json
+from pathlib import Path
+
+path = Path("verification.json")
+
+if not path.is_file():
+    raise SystemExit(1)
+
+report = json.loads(path.read_text(encoding="utf-8"))
+
+if (
+    report.get("scope") != "full"
+    or not report.get("passed", False)
+    or report.get("has_failures", False)
+    or report.get("requires_review", False)
+):
+    raise SystemExit(1)
+"""
+
+                result = await session.exec(
+                    f"cd {quoted_dir} && "
+                    f"python3 -c {shlex.quote(check_code)}",
+                    timeout_sec=10,
+                )
+
+                if result["exit_code"] != 0:
+                    validation_warnings.append(
+                        "Final verification report is missing, "
+                        "incomplete, invalid, requires review "
+                        "or contains failures"
+                    )
+
+        except Exception as exc:
+            validation_warnings.append(
+                "Final structural validation could not finish: "
+                + type(exc).__name__
+            )
+
+        # Record generic diagnostics without source data.
+        for warning in validation_warnings:
+            await session.log(f"workflow: {warning}")
+
+        # --------------------------------------------------
+        # 11. Return final response
+        # --------------------------------------------------
+        final_response = (
             session.final_message
             or "(pi stopped without a final message)"
         )
 
+        if validation_warnings:
+            final_response += (
+                "\n\nWorkflow validation warnings:\n"
+                + "\n".join(
+                    f"- {warning}"
+                    for warning in validation_warnings
+                )
+            )
+
+        return final_response
+
     finally:
+        # --------------------------------------------------
+        # 12. Clean up remote temporary files
+        # --------------------------------------------------
         try:
             result = await session.exec(
-              f"rm -rf -- {shlex.quote(state_dir)}",
-              timeout_sec=10,
+                f"rm -rf -- {quoted_dir}",
+                timeout_sec=10,
             )
 
             if result["exit_code"] != 0:
-                print("Warning: remote agent cleanup failed")
+                print(
+                    "Warning: remote agent cleanup failed"
+                )
 
         except Exception as exc:
             print(
