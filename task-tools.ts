@@ -32,6 +32,11 @@ import path from 'node:path';
 const RELAY = process.env.TASK_RELAY_URL ?? "";
 const WORKDIR = process.env.TASK_WORKDIR ?? "/";
 const MAX_EXEC_SEC = 600;
+const STAGE_DEADLINE_MS = Number(
+    process.env.AGENT_STAGE_DEADLINE_MS ?? "0"
+);
+
+const EXEC_SAFETY_BUFFER_SEC = 5;
 const IMAGES: Record<string, string> = {
 	".png": "image/png",
 	".jpg": "image/jpeg",
@@ -118,6 +123,35 @@ export function execLimit(timeout: unknown, max: number): number {
 	return usable ? Math.max(1, Math.ceil(Math.min(seconds, max))) : max;
 }
 
+export function stageExecLimit(timeout: unknown): number {
+    // Preserve existing behavior outside controlled stages.
+    if (STAGE_DEADLINE_MS === 0) {
+        return execLimit(timeout, MAX_EXEC_SEC);
+    }
+
+    if (!Number.isFinite(STAGE_DEADLINE_MS)) {
+        throw new Error("Invalid stage deadline");
+    }
+
+    const remainingSec = Math.floor(
+        (STAGE_DEADLINE_MS - Date.now()) / 1000
+    );
+
+    const availableSec =
+        remainingSec - EXEC_SAFETY_BUFFER_SEC;
+
+    if (availableSec < 1) {
+        throw new Error(
+            "Insufficient stage time for remote execution"
+        );
+    }
+
+    return execLimit(
+        timeout,
+        Math.min(MAX_EXEC_SEC, availableSec)
+    );
+}
+
 /**
  * Formats `exec` output as shown by a bash call, appending a truncation notice
  * at the end when the evaluator cut the middle of the output.
@@ -175,7 +209,7 @@ export default function registerTaskTools(pi: ExtensionAPI) {
 			operations: {
 				exec: async (command, cwd, { onData, signal, timeout }) => {
 					if (signal?.aborted) throw new Error("aborted");
-					const limit = execLimit(timeout, MAX_EXEC_SEC);
+					const limit = stageExecLimit(timeout);
 					const run = relay("exec", { command: `cd ${quote(cwd)} || exit 1\n${command}`, timeout_sec: limit });
 					// The relay cannot cancel an exec: an abort stops the wait, and the command runs on to its time limit.
 					const abort = new Promise<never>((_, reject) =>

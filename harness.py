@@ -45,6 +45,9 @@ import uuid
 
 import taskbridge
 
+from pi_runner import PiRunner
+from workflow_manager import WorkflowManager
+
 HERE = pathlib.Path(__file__).resolve().parent
 
 WORKFLOW_SCRIPTS = (
@@ -84,39 +87,6 @@ COMPAT = {
 }
 # A model pi's catalog does not know gets these limits; tune them for yours.
 UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
-NOTE = (
-    "You are working on an engineering task. Your tools act on the task's Linux"
-    " container, whose working directory is {workdir}; it has no internet"
-    " access. Read the whole instruction and the files it points to, put every"
-    " deliverable exactly where and in the format the instruction asks, and"
-    " check what you wrote. When you are done, reply with a short summary of"
-    " what you delivered and where."
-)
-TIME_NOTE = (
-    " You have about {minutes} minutes in all; leave time to finish the"
-    " deliverables."
-)
-
-
-def note(session: taskbridge.Session) -> str:
-  """Returns the text appended to Pi's system prompt for a task.
-
-  Pi is stopped `STOP_BEFORE_SEC` before the deadline, so the prompt note
-  reports the remaining time available before that cutoff.
-
-  Args:
-    session: Active task session.
-
-  Returns:
-    `NOTE` for the task's workdir, plus `TIME_NOTE` when the task has a limit.
-  """
-  left = session.time_left()
-  text = NOTE.format(workdir=session.workdir)
-  if left is None:
-    return text
-  return text + TIME_NOTE.format(minutes=int(left // 60))
-
-
 def provider() -> tuple[str, dict[str, Any]]:
   """Returns the Pi provider name and its `models.json` entry.
 
@@ -205,65 +175,8 @@ def configure(
   return name, model
 
 
-class Run:
-  """Tracks JSON stream events from a single Pi subprocess run."""
-
-  def __init__(self, session: taskbridge.Session, model: str):
-    self.session, self.model, self.replies = session, model, 0
-
-  async def on_event(self, event: dict[str, Any]) -> None:
-    """Processes a parsed JSON event from Pi, updating final message and usage.
-
-    Args:
-      event: Decoded JSON event dictionary from Pi's stdout stream.
-    """
-    kind, message = event.get("type"), event.get("message") or {}
-    if kind == "message_end" and message.get("role") == "assistant":
-      self.replies += 1
-      text = "\n".join(
-          b.get("text", "")
-          for b in message.get("content") or []
-          if b.get("type") == "text"
-      )
-      if text.strip():
-        self.session.final_message = text.strip()
-      if message.get("stopReason") == "error":
-        await self.session.log(
-            f"pi: model error: {message.get('errorMessage')}"
-        )
-      # input_tokens counts cached prompt tokens too
-      u = message.get("usage") or {}
-      await self.session.usage(
-          self.model,
-          input_tokens=u.get("input", 0)
-          + u.get("cacheRead", 0)
-          + u.get("cacheWrite", 0),
-          output_tokens=u.get("output", 0),
-          cache_read_tokens=u.get("cacheRead", 0),
-      )
-    elif kind == "tool_execution_start":
-      await self.session.log(
-          f"pi: tool started: {event.get('toolName')}"
-      )
-    elif kind in ("auto_retry_start", "compaction_start"):
-      await self.session.log(f"pi: {kind}")
-
-  async def on_line(self, line: bytes) -> None:
-    """Parses a raw stdout line from Pi as JSON and forwards it to `on_event`.
-
-    Args:
-      line: Raw line bytes emitted by Pi.
-    """
-    try:
-      event = json.loads(line)
-    except ValueError:
-      return
-    if isinstance(event, dict):
-      await self.on_event(event)
-
-
 async def solve(session: taskbridge.Session) -> str:
-    """Runs a hybrid state-driven Pi agent on a single PLE task."""
+    """Initialize one task environment and delegate to the workflow controller."""
 
     # Remote temporary directory inside the PLE task container.
     state_dir = f"/tmp/ple-agent-{uuid.uuid4().hex}"
@@ -338,128 +251,33 @@ async def solve(session: taskbridge.Session) -> str:
                 "workflow: initial capability discovery failed"
             )
 
-        # --------------------------------------------------
-        # 5. Load custom agent workflow
-        # --------------------------------------------------
-        workflow = (HERE / "agent_prompt.md").read_text(
-            encoding="utf-8"
-        )
+        # Common instructions only; the controller supplies each stage prompt.
+        common_prompt = (HERE / "agent_prompt.md").read_text(encoding="utf-8")
+        common_prompt += f"""
 
-        custom_prompt = f"""
-{workflow}
-
-## Runtime Environment
-
-Task workspace: {session.workdir}
+## Runtime environment
+Your tools operate in the isolated task container, not the serve container.
+Task working directory: {session.workdir}
 Assigned scratch directory: {state_dir}
-
-Available workflow scripts:
-
-- {state_dir}/preprocessor.py
-- {state_dir}/state_manager.py
-- {state_dir}/plan_manager.py
-- {state_dir}/verifier.py
-
-Managed working files:
-
-- Project state: {state_path}
-- Capabilities: {state_dir}/capabilities.json
-- File inventory: {state_dir}/file_inventory.json
-- Extracted data: {state_dir}/extracted_data/
-- Execution plan: {state_dir}/plan.json
-- Plan draft: {state_dir}/plan_draft.json
-- Verification report: {state_dir}/verification.json
-- Task requirements: {state_dir}/task_requirements.json
-- Temporary scripts: {scripts_dir}
-
-## Initialization Status
-
-The harness has already transferred the workflow scripts
-and initialized the managed project state.
-
-Do not initialize project_state.json again.
-
-The harness has attempted initial capability discovery.
-If capabilities.json is missing, regenerate it through
-preprocessing.
-
-Source preprocessing has not yet been performed because
-the authorized source directory depends on the task.
-
-After understanding the original task, identify the
-authorized source directory and run:
-
-python3 {state_dir}/preprocessor.py SOURCE_ROOT {state_dir}
-
-Replace SOURCE_ROOT with the actual authorized source
-directory. Quote paths containing spaces.
-
-Do not blindly scan the entire task container or unrelated
-application infrastructure.
-
-If inputs are distributed across unrelated directories,
-use targeted inspection rather than scanning a broad
-common ancestor.
-
-For workflow commands using relative paths, first change
-to the assigned scratch directory.
-
-For example:
-
-cd {state_dir} && python3 state_manager.py project_state.json validate
-
-Use absolute paths for original source files and required
-deliverables.
-
-## Critical Execution Rules
-
-1. Store important facts using the state manager.
-2. Verify critical inputs before dependent calculations.
-3. Declare required and produced facts in the DAG.
-4. Execute ready steps using the plan manager.
-5. Use deterministic code for numerical computations.
-6. Correct invalid facts and recompute affected results.
-7. Verify final deliverables against the original task.
-
-Do not modify managed state or plan files directly.
-
-Keep internal working files inside the scratch directory.
-
-Save requested deliverables at the locations specified
-in the original task instruction, not inside scratch.
-
-The harness will remove the scratch directory after
-execution.
-
-The original task takes priority over workflow
-administration. Adapt the workflow to task complexity.
+The task container has no internet access.
+The workflow scripts have been transferred and project_state.json initialized.
+Do not reinitialize state. The controller owns preprocessing and plan progression.
+Use absolute source and deliverable paths. Keep temporary work in scratch.
 """
 
-        system_prompt = (
-            note(session) + "\n\n" + custom_prompt
-        )
-
-        # --------------------------------------------------
-        # 6. Initialize local Pi environment
-        # --------------------------------------------------
+        # One local configuration and one Relay for all independent Pi runs.
         with tempfile.TemporaryDirectory(
             prefix="pi-",
             dir=os.environ.get("HOME") or None,
             ignore_cleanup_errors=True,
         ) as scratch:
-
-            agent_dir, work = (
-                pathlib.Path(scratch) / "agent",
-                pathlib.Path(scratch) / "work",
-            )
-
+            agent_dir = pathlib.Path(scratch) / "agent"
+            work = pathlib.Path(scratch) / "work"
             agent_dir.mkdir()
             work.mkdir()
 
             async with taskbridge.Relay(session) as relay:
-
                 env = relay.env()
-
                 env.update(
                     PI_CODING_AGENT_DIR=str(agent_dir),
                     PI_OFFLINE="1",
@@ -468,201 +286,34 @@ administration. Adapt the workflow to task complexity.
                     NODE_NO_WARNINGS="1",
                     TASK_WORKDIR=session.workdir,
                 )
-
                 name, model = await asyncio.to_thread(
-                    configure,
-                    agent_dir,
-                    relay,
-                    session,
-                    env,
+                    configure, agent_dir, relay, session, env
                 )
-
-                # ------------------------------------------
-                # 7. Configure Pi
-                # ------------------------------------------
-                argv = [
-                    PI,
-                    "--print",
-                    "--mode",
-                    "json",
-                    "--no-session",
-                    "-nc",
-                    "-ns",
-                    "-np",
-                    "-na",
-                    "-e",
-                    str(HERE / "task-tools.ts"),
-                    "--provider",
-                    name,
-                    "--model",
-                    model,
-                    "--thinking",
-                    THINKING,
-                    "--append-system-prompt",
-                    system_prompt,
-                ]
-
-                run = Run(session, model)
-
-                # ------------------------------------------
-                # 8. Execute Pi
-                # ------------------------------------------
-                done = await taskbridge.run_process(
-                    argv,
-                    session,
+                runner = PiRunner(
+                    session=session,
+                    pi_path=PI,
+                    provider=name,
+                    model=model,
                     env=env,
-                    cwd=str(work),
-                    on_line=run.on_line,
-                    stdin=session.instruction.encode(),
-                    stop_before_sec=max(
-                        STOP_BEFORE_SEC, 20
-                    ),
-                    log_prefix="pi: ",
+                    workdir=work,
+                    extension_path=HERE / "task-tools.ts",
+                    common_prompt=common_prompt,
+                    thinking=THINKING,
+                    reserve_sec=STOP_BEFORE_SEC,
                 )
-
-        # --------------------------------------------------
-        # 9. Confirm that Pi produced a response
-        # --------------------------------------------------
-        if not run.replies:
-            raise RuntimeError(
-                f"pi exited with {done.code} "
-                "before the model answered"
-            )
-
-        # --------------------------------------------------
-        # 10. Final structural validation
-        # --------------------------------------------------
-        validation_warnings = []
-
-        try:
-            left = session.time_left()
-
-            # Reserve time for cleanup.
-            if left is None or left > 25:
-
-                result = await session.exec(
-                    f"cd {quoted_dir} && "
-                    "python3 state_manager.py "
-                    "project_state.json validate",
-                    timeout_sec=10,
+                manager = WorkflowManager(
+                    session=session,
+                    runner=runner,
+                    workspace=state_dir,
+                    reserve_sec=STOP_BEFORE_SEC,
                 )
-
-                if result["exit_code"] != 0:
-                    validation_warnings.append(
-                        "Project state validation failed"
-                    )
-
-            left = session.time_left()
-
-            if left is None or left > 25:
-
-                # Validate and synchronize the DAG, if one
-                # was created for this task.
-                check_code = """
-from pathlib import Path
-from plan_manager import read, validate, sync
-from state_manager import load
-from preprocessor import save
-
-path = Path("plan.json")
-
-if path.exists():
-    plan = read(path)
-    steps = validate(plan)
-    facts = load("project_state.json")["facts"]
-
-    sync(steps, facts)
-    save(path, plan)
-
-    if not all(
-        step["status"] == "completed"
-        for step in steps.values()
-    ):
-        raise SystemExit(1)
-"""
-
-                result = await session.exec(
-                    f"cd {quoted_dir} && "
-                    f"python3 -c {shlex.quote(check_code)}",
-                    timeout_sec=10,
-                )
-
-                if result["exit_code"] != 0:
-                    validation_warnings.append(
-                        "Execution plan incomplete or invalid"
-                    )
-
-            left = session.time_left()
-
-            if left is None or left > 25:
-
-                # Inspect the latest verification report.
-                # This is not a fresh verification run.
-                check_code = """
-import json
-from pathlib import Path
-
-path = Path("verification.json")
-
-if not path.is_file():
-    raise SystemExit(1)
-
-report = json.loads(path.read_text(encoding="utf-8"))
-
-if (
-    report.get("scope") != "full"
-    or not report.get("passed", False)
-    or report.get("has_failures", False)
-    or report.get("requires_review", False)
-):
-    raise SystemExit(1)
-"""
-
-                result = await session.exec(
-                    f"cd {quoted_dir} && "
-                    f"python3 -c {shlex.quote(check_code)}",
-                    timeout_sec=10,
-                )
-
-                if result["exit_code"] != 0:
-                    validation_warnings.append(
-                        "Final verification report is missing, "
-                        "incomplete, invalid, requires review "
-                        "or contains failures"
-                    )
-
-        except Exception as exc:
-            validation_warnings.append(
-                "Final structural validation could not finish: "
-                + type(exc).__name__
-            )
-
-        # Record generic diagnostics without source data.
-        for warning in validation_warnings:
-            await session.log(f"workflow: {warning}")
-
-        # --------------------------------------------------
-        # 11. Return final response
-        # --------------------------------------------------
-        final_response = (
-            session.final_message
-            or "(pi stopped without a final message)"
-        )
-
-        if validation_warnings:
-            final_response += (
-                "\n\nWorkflow validation warnings:\n"
-                + "\n".join(
-                    f"- {warning}"
-                    for warning in validation_warnings
-                )
-            )
-
-        return final_response
+                final_response = await manager.run()
+                session.final_message = final_response
+                return final_response
 
     finally:
         # --------------------------------------------------
-        # 12. Clean up remote temporary files
+        # Clean up remote temporary files
         # --------------------------------------------------
         try:
             result = await session.exec(

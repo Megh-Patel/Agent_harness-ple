@@ -59,7 +59,27 @@ def records(path):
     else: raise NotImplementedError(ext)
 
 
-def preprocess(root, output, max_bytes=32*1024**2, max_records=200000):
+def file_hash(path):
+    """Calculate SHA-256 without loading the entire file into memory."""
+
+    digest = hashlib.sha256()
+
+    with Path(path).open("rb") as f:
+        for chunk in iter(
+            lambda: f.read(1024 * 1024),
+            b""
+        ):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def preprocess(
+    root,
+    output,
+    max_bytes=32 * 1024**2,
+    max_records=200000
+):
     root, output = Path(root).resolve(), Path(output).resolve()
 
     if not root.is_dir() or root == output or root.is_relative_to(output):
@@ -108,7 +128,20 @@ def preprocess(root, output, max_bytes=32*1024**2, max_records=200000):
 
             inventory.append(entry)
 
-            # Defer large files for adaptive inspection
+            # Preserve source fingerprint before extraction.
+            # This includes large and unsupported files.
+            try:
+                entry['sha256'] = file_hash(p)
+
+            except OSError as e:
+                entry.update(
+                    status='deferred',
+                    reason=f'Source hashing failed: {type(e).__name__}'
+                )
+                continue
+
+            # Defer large files for adaptive inspection.
+            # The source fingerprint is already available.
             if entry['size'] > max_bytes:
                 entry.update(
                     status='deferred',
@@ -148,7 +181,9 @@ def preprocess(root, output, max_bytes=32*1024**2, max_records=200000):
                 if entry['status'] == 'pending':
                     entry['status'] = (
                         'partial'
-                        if p.suffix.lower() in {'.pdf', '.docx', '.xlsx'}
+                        if p.suffix.lower() in {
+                            '.pdf', '.docx', '.xlsx'
+                        }
                         else 'parsed'
                     )
 
@@ -158,19 +193,20 @@ def preprocess(root, output, max_bytes=32*1024**2, max_records=200000):
                         'formula results may require further inspection'
                     )
 
-                # Preserve source fingerprint for verification
-                entry['sha256'] = hashlib.sha256(
-                    p.read_bytes()
-                ).hexdigest()
-
             except Exception as e:
                 dest.unlink(missing_ok=True)
+
+                # Remove references to unsuccessful extraction
+                entry.pop('extracted', None)
 
                 entry.update(
                     status='deferred',
                     reason=f'{type(e).__name__}: {e}',
                     records=0
                 )
+
+                # Keep the source fingerprint even when
+                # extraction fails.
 
     # Save the complete file inventory
     save(
@@ -200,7 +236,8 @@ def discover_capabilities():
         "lxml": "XML parsing",
         "scipy": "Scientific computations",
         "duckdb": "Data querying",
-        "pyarrow": "Parquet processing"
+        "pyarrow": "Parquet processing",
+        "sympy": "Symbolic mathematics"
     }
 
     commands = [
