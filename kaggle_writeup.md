@@ -1,111 +1,147 @@
-# Evidence-Grounded Agent Harness for Engineering Problem Solving
+# Autonomous Engineering Agents: A Study of Verification, Accuracy and Efficiency
 
-**Author:** Megh Patel  
-**Submission commit:** 913419f87daeab617cc2de2af43603790d31d7fb
+**Author:** Megh Patel
 
 ## 1. Objective
 
-Engineering tasks require an agent to identify applicable information across spreadsheets, drawings and technical documents, perform accurate calculations, and produce usable deliverables. An incorrect early assumption can propagate through an otherwise mathematically correct solution.
+Engineering tasks require agents to interpret technical drawings, spreadsheets and documents, perform numerical calculations, and generate usable deliverables. An incorrectly interpreted source value can propagate through an otherwise mathematically correct solution.
 
-This project investigates whether an existing coding agent can become more reliable through structured working memory, deterministic verification, and independent review of consequential inputs. The objective is to prevent cascading errors without imposing so much workflow overhead that the agent cannot finish the task.
+This project investigates whether deterministic tools, structured working memory and independent supervision improve an autonomous coding agent's ability to solve engineering problems. The objective is to reduce cascading errors without sacrificing execution efficiency or task completion.
 
-I used the Pi coding agent, Python, Taskbridge, Docker and Harbor. The harness interacts with the isolated engineering environment through authorized file and execution tools. Development used Gemini 3.1 Pro Preview, Gemini 4 Argon and Gemini 3.8 Flash; Gemini 3.1 Pro Preview served as the local grading model.
+The project uses the Pi coding agent, Python, Taskbridge, Docker and Harbor. Development experiments used Gemini 3.1 Pro Preview, Gemini 4 Argon and Gemini 3.8 Flash. Gemini 3.1 Pro Preview served as the local grading model.
 
-## 2. Selected Architecture
+**Principal result:** The original autonomous baseline achieved the joint-highest observed score of 0.326 while using substantially fewer computational resources than the successful supervised experiment. More elaborate verification architectures did not demonstrate a consistent performance improvement.
 
-The selected design (V6) combines a persistent Pi worker, a deterministic Python controller and an independent Pi supervisor. Unlike earlier variants, it does not launch a separate agent for every execution step.
+## 2. Baseline Architecture and Evaluation
 
-The V6 architecture diagram in the Media Gallery illustrates the persistent worker, controller-managed state, verification checkpoint and targeted correction loop.
+The initial V1 architecture relied on Pi's autonomous reasoning and tool execution. The agent interpreted the task, inspected authorized source files, wrote and executed scripts when necessary, performed calculations, and produced the requested deliverables. Workflow decisions were guided by prompts rather than a separate deterministic controller.
 
-### Evidence-grounded working memory
+On the public development task `engineers-estimate-check`, which requires reconciling engineering estimates and producing a technical memo, the baseline using Gemini 3.1 Pro Preview achieved:
 
-The preprocessor inventories authorized files and discovers available parsing libraries. Common formats are processed deterministically; complex engineering documents may require task-specific inspection scripts. Parsed evidence is cached for reuse.
+- **Score:** 0.326 (15 of 46 weighted points).
+- **Runtime:** 2,428 seconds.
+- **Total input tokens:** approximately 1.673 million.
+- **Non-cached input tokens:** approximately 465,000.
+- **Output tokens:** approximately 30,900.
 
-The worker proposes observed, derived and inferred facts in structured JSON. Observed facts retain source identifiers, file fingerprints, exact locations and extraction references. Derived facts declare their dependencies and calculation methods. The controller validates and commits proposals, owns verification status, and invalidates dependent facts when inputs change. Raw source values remain distinguishable from interpreted or calculated values.
+The baseline demonstrated that an autonomous coding agent could perform engineering-oriented file inspection, computation and document generation. However, it remained vulnerable to incorrect source interpretation, omitted requirements and cascading calculation errors.
 
-### Deterministic and semantic verification
+These limitations motivated the development of multiple experimental architectures.
 
-The Python verifier checks supported source values, file integrity, dependencies and arithmetic. It reports discrepancies or unresolved checks instead of silently replacing values. Complex interpretations may require recorded manual-review evidence, which is not equivalent to deterministic proof.
+## 3. Experimental Architectures
 
-Consider a schedule listing a unit price of $200, followed by a revision increasing it to $300. A worker might select the earlier price and correctly calculate 10 × $200 = $2,000. Both the source-value lookup and arithmetic can pass, although the applicable cost is $3,000. This illustrates why matching evidence alone is insufficient.
+### V2 — Hybrid deterministic tools
 
-The independent supervisor reviews selected consequential facts using neutral descriptions and controller-approved cached evidence, initially without the worker's proposed answers. It considers source relevance, units, exceptions and interpretation, rather than repeating file extraction. Python compares findings, requests targeted corrections, and re-verifies changed inputs. Once the required checkpoint passes, the persistent worker proceeds autonomously.
+V2 introduced deterministic preprocessing, structured fact storage, dependency-aware planning and source/arithmetic verification. Python handled supported computations and data processing, while Pi retained responsibility for determining workflow progression.
 
-The supervisor checks selected inputs, not every calculation or requirement. The design therefore improves traceability and provides a mechanism for semantic review, but does not guarantee correctness.
+The score decreased slightly to 0.304, but runtime fell to 804 seconds, approximately one-third of the baseline runtime. Total input tokens decreased by approximately 31.6%, and output tokens decreased by approximately 21.7%.
 
-## 3. Architectural Evolution and Experiments
+This was the most promising efficiency result among the tested alternatives. Its limitation was that prompt-based instructions could not guarantee that the agent would invoke verification at the appropriate time.
 
-All recorded development evaluations concerned one public task, `engineers-estimate-check`, which requires reconciliation of engineering estimate information and delivery of a technical memo. Scores reported here are local weighted rewards, not official leaderboard results.
+### V3 — Controlled stage execution
 
-### V1–V2: Autonomous baseline and hybrid tools
+V3 transferred workflow progression to a Python controller. Separate Pi subprocesses performed task understanding, extraction, correction, planning and execution.
 
-V1 relied on Pi's autonomous reasoning. It achieved 15 of 46 weighted points (0.326). Early observations suggested that incorrectly interpreted inputs could propagate into later calculations.
+The objective was to enforce mandatory verification before subsequent stages could begin. However, missing source metadata, invalid fact records and exhausted stage budgets prevented execution. The run scored zero after 2,076 seconds.
 
-V2 introduced deterministic preprocessing, structured state, a dependency-aware execution DAG and source/arithmetic verification. Its score decreased slightly to 0.304, but observed input consumption fell 31.6%, output consumption fell 21.7%, and recorded runtime decreased from 2,428 to 804 seconds. The agent retained responsibility for invoking the tools, so workflow adherence was not guaranteed.
+The experiment demonstrated that enforcing workflow stages does not guarantee task completion, especially when independent sessions must reconstruct context and satisfy rigid output schemas.
 
-### V3–V4: Deterministic orchestration and recovery
+### V4 — Transactional state and recovery
 
-V3 transferred workflow progression to Python, launching isolated Pi sessions for understanding, extraction, correction, planning and execution. Missing source metadata, invalid state records and exhausted stage budgets prevented verification. The required deliverable was never generated.
+V4 introduced transactional batch commits, checkpoints, bounded retries, dependency invalidation and best-effort delivery. These changes were intended to preserve valid work and recover from unsuccessful verification.
 
-V4 introduced transactional batch commits, checkpoints, bounded retries, independent execution branches and best-effort delivery. Although a deliverable was produced, it earned only 3 of 46 weighted points. All four high-weight criteria failed. The trajectory grew from 135 to 840 recorded steps, suggesting that recovery and administrative work consumed substantial resources without improving accuracy.
+The agent produced a deliverable, but the score was only 0.065 (3 of 46 weighted points) after 7,752 seconds. All four high-weight grading criteria failed.
 
-### V5: Persistent worker
+The recorded trajectory increased from 135 steps in V3 to 840 in V4. Recovery mechanisms improved the ability to preserve intermediate work, but the additional overhead did not translate into stronger engineering results.
 
-V5 replaced fresh subprocesses with a persistent RPC session and removed explicit step-by-step DAG execution. It retained controller-owned state, on-demand extraction and mandatory input verification.
+### V5 — Persistent worker
 
-Gemini 3.1 Pro Preview achieved 0.304. Gemini 4 Argon stopped during extraction; retry-related proposal loss and API reliability were observed issues, although their individual effects were not isolated. Gemini 3.8 Flash achieved 0.109. Deterministic verification remained unable to guarantee semantic relevance.
+V5 replaced isolated subprocesses with a persistent Pi RPC session. It removed explicit step-by-step DAG execution while retaining controller-owned state, on-demand extraction and mandatory verification.
 
-### V6–V6.2: Independent supervision
+The Gemini 3.1 Pro Preview run achieved 0.304. Gemini 4 Argon stopped during extraction and scored zero, while Gemini 3.8 Flash achieved 0.109. Model availability and provider reliability also affected development, although their effects were not isolated.
 
-Initial V6 experiments introduced a second Pi session before execution. Repeated source investigation and incomplete reviews caused three zero-score runs. Restricting the supervisor to existing extraction evidence reduced duplicated work and separated independent interpretation from repeated parsing.
+The architecture reduced the need to reconstruct conversation history. Nonetheless, deterministic verification could not reliably establish whether an extracted value was the correct value for the original task.
 
-The successful December 29 variant checked 59 committed facts: 52 passed deterministically and seven had manual-review evidence. After targeted correction and re-review, all five selected consequential facts were corroborated. The worker achieved 0.326, matching the baseline.
+### V6 — Independent input supervision
 
-V6.1 added requirement-to-evidence coverage auditing, batched reviews and separate time budgets. Both measured runs scored zero. In the second run, deterministic verification and coverage checks passed, but two unresolved fact comparisons blocked execution.
+V6 investigated whether a second agent could reduce semantic errors before calculations began. The experimental design combined a persistent Pi worker, a deterministic Python controller and an independent Pi supervisor.
 
-V6.2 introduced representation-aware comparison and targeted clarification. Numeric formatting, shortened quotations and unit aliases were distinguished from genuine disagreements. Eighteen synthetic supervisor and controller tests passed, but the live score fell to 0.109. The available aggregate result does not establish the precise cause.
+The worker recorded source-backed facts with file identifiers, fingerprints, exact locations and references to cached extraction evidence. Derived facts declared dependencies and calculation methods. Python validated proposals, managed verification status and invalidated dependent facts when inputs changed.
 
-## 4. Evaluation and Efficiency
+Deterministic source matching alone cannot establish semantic correctness. For example, if a unit price is listed as $200 and subsequently revised to $300, selecting the earlier value could produce a mathematically correct but substantively incorrect calculation. The supervisor was introduced to investigate such source-selection problems.
 
-The Evaluation Results and Score versus Runtime figures in the Media Gallery summarize all 14 measured runs on the selected development task. The latter uses runtime as a resource proxy rather than monetary cost.
+The independent supervisor reviewed selected consequential facts using relevant extracted evidence, initially without seeing the worker's proposed answers. It assessed source relevance, context, units and qualifications. The controller compared findings and requested targeted corrections before authorizing autonomous execution.
 
-### Resource consumption
+The V6 Architecture figure in the Media Gallery illustrates this experimental workflow.
 
-The Resource Consumption figure in the Media Gallery compares total and non-cached input tokens, output tokens, and cache utilization for selected architectural versions.
+Initial versions suffered from duplicated source investigation, timeouts and incomplete approval, producing three zero-score runs. Restricting the supervisor to cached evidence reduced repeated extraction.
 
-The successful V6 run matched V1's score but consumed 10.18 times the cumulative input tokens, 5.40 times the output tokens and 49.3% more recorded runtime. Caching limited the increase in non-cached input to approximately 6.2%, but did not establish monetary savings. Actual provider costs were not measured; these resource metrics are proxies, not billed costs.
+On December 29, a V6 run using Gemini 3.8 Flash achieved 0.326. Of 59 committed facts, 52 passed deterministic checks and seven had recorded manual-review evidence. All five selected consequential facts were eventually corroborated.
 
-The simpler V2 design exhibited the lowest recorded runtime. These observations do not establish causality or a performance-cost frontier because solver models, task revisions and evaluation conditions changed during development.
+Although this matched the baseline's score, it did not improve its observed computational efficiency.
 
-## 5. Failure Analysis and Engineering Insights
+### V6.1–V6.2 — Coverage and reconciliation experiments
 
-The Observed Failure and Delivery Outcomes figure in the Media Gallery classifies the seven zero-score runs and seven nonzero-score runs on the selected task.
+V6.1 extended supervision to requirement-level evidence coverage and batched reviews. Both measured runs scored zero. In one case, deterministic verification and coverage checks passed, but two unresolved fact comparisons still prevented execution.
 
-- **Semantic errors can survive verification.** Correct arithmetic on the wrong governing input remains incorrect. Provenance, surrounding context and independent interpretation are needed.
-- **Omission is different from inconsistency.** A verifier can validate every recorded fact while the worker misses an entire requirement or source. Requirement coverage was introduced to address this, but its mandatory gate increased the risk of non-delivery.
-- **Strict gates trade accuracy risk for completion risk.** Seven measured runs scored zero after the workflow failed to authorize or complete execution. A timeout or incomplete review should be distinguished from a confirmed factual error.
-- **Representation is not necessarily disagreement.** One logged comparison contrasted a complete document note with its relevant short phrase. Another found matching monetary values but missing or inconsistent unit metadata. These situations require clarification, not automatic overwriting of valid source observations.
-- **Repeated reasoning is expensive.** Fresh sessions, repeated parsing, excessive state updates and correction cycles can consume the budget intended for solving the original problem.
-- **Internal success is not benchmark success.** Passing state validation, coverage checks or synthetic tests does not demonstrate correct final engineering outputs.
+V6.2 attempted to distinguish formatting differences, unit aliases and shortened source quotations from genuine factual disagreement. Eighteen synthetic supervisor and controller tests passed, but the live evaluation produced a score of 0.109 after 5,721 seconds. The precise cause of the lower score was not established.
 
-I therefore selected the earlier V6 design instead of the more restrictive V6.1/V6.2 variants. This preserves independent pre-execution review and provenance while avoiding an additional mandatory coverage gate. The selection reflects the system's reliability and traceability objectives, not demonstrated superiority in accuracy or efficiency. The recovered V6 source snapshot passed local compilation and interface checks but has not been benchmarked again; the reported score belongs to the historical run.
+A subsequent attempt to reproduce the earlier V6 success using recovered historical source files also scored zero. Both supervisor calls completed, and the deterministic verification gate passed. However, three comparisons contrasted raw Excel formula strings with calculated numeric results, while a fourth compared an identical count with missing unit information. Only one of the five selected facts was corroborated.
 
-## 6. Generalizability and Limitations
+The controller therefore refused to authorize execution. These comparisons did not establish that the underlying calculated values were incorrect; they exposed a mismatch between evidence representations and the approval rules. The historical V6 score was not consistently reproducible, and the recovered code was not independently confirmed to be byte-for-byte identical to the original build.
 
-The controller and evidence schemas are not designed around one engineering discipline. The separation of parsing, fact storage, verification and model reasoning allows the same architectural principles to be applied across different engineering tasks and supported models. The local experiments exercised three Gemini variants, but did not establish model-independent accuracy.
+## 4. Evaluation and Resource Efficiency
 
-This study is exploratory: all 14 measured runs concern a single repeatedly used public development task, with no repeated controlled trials per configuration. The full 29-task development-set evaluation and failure breakdown are unavailable. Model changes, provider variability, task-repository updates and local grading limit comparisons. Infrastructure failures without measured rewards were excluded. No official hidden-set results or measured monetary costs are claimed.
+The Evaluation Results, Resource Consumption and Score versus Runtime figures in the Media Gallery summarize the 14 originally documented benchmark runs. The subsequent failed reproduction attempt is discussed separately in Section 3 and is not included in those figures.
 
-Future work should test multiple tasks and repeated seeds, isolate architectural components through ablations, and compare actual delivery rates and costs. Verification should prioritize consequential inputs, distinguish uncertainty from confirmed errors, and reserve sufficient time for supported partial delivery without falsely declaring unresolved work verified.
+Three configurations stand out:
+
+- **V1 autonomous baseline:** joint-highest observed score of 0.326, with the lower runtime and token consumption among the two tied highest-scoring runs.
+- **V2 hybrid architecture:** fastest observed runtime, achieving a near-best score of 0.304 in 804 seconds.
+- **V6 supervised architecture:** matched the baseline's score in one run but required 3,624 seconds, approximately 17.030 million cumulative input tokens and 166,800 output tokens.
+
+Compared with V1, the successful V6 run required approximately 49.3% more runtime, 10.18 times the cumulative input tokens and 5.40 times the output tokens. Non-cached input increased by approximately 6.2%, reflecting substantial context caching.
+
+These are resource-consumption proxies, not measured monetary costs. Because the successful baseline and supervised runs used different solver models, the comparison does not isolate the causal effect of supervision.
+
+Based on the observed results, I consider the autonomous baseline the strongest overall configuration among the tied highest-scoring runs. V2 presents an attractive alternative when runtime efficiency is prioritized. The supervised implementation is retained as an experiment, not presented as an improvement over the baseline.
+
+## 5. Lessons Learned
+
+The experiments revealed several limitations of structured agent orchestration:
+
+- **Semantic relevance differs from numerical correctness.** Matching an extracted value to a source does not prove that the source is applicable to the task.
+- **Strict verification creates completion risk.** Unresolved comparisons and incomplete reviews can block all execution, even when some valid work could be delivered.
+- **Representation differences require clarification.** Raw formulas, calculated results, raw quotations and interpreted values must be distinguished rather than compared indiscriminately.
+- **Omission differs from inconsistency.** A verifier may approve every recorded fact while missing information that the worker never extracted.
+- **Complex orchestration consumes resources.** Additional state updates, repeated reasoning and correction stages can reduce the time available for the actual task.
+- **Synthetic validation differs from benchmark performance.** Correct controller behavior in unit tests does not establish the accuracy of a final engineering deliverable.
+
+The Observed Failure and Delivery Outcomes figure illustrates the original 14 measured runs. It highlights how verification failures sometimes translated into complete non-delivery.
+
+## 6. Limitations and Future Work
+
+The experiments repeatedly used one public development task. The full development set was not evaluated, and controlled repeated trials were not completed for every configuration. Solver models, task-repository revisions and provider behavior varied over time. Infrastructure failures without measured rewards were excluded.
+
+Consequently, these results are exploratory. No official leaderboard performance, hidden-set generalization, reliably reproducible score or measured monetary cost is claimed.
+
+Future work should evaluate multiple tasks under fixed model and task revisions, repeat trials, and isolate the contribution of each architectural component. Selective verification of high-impact inputs, explicit handling of uncertainty, and enough time for supported partial delivery are promising directions.
 
 ## 7. Conclusion
 
-The experiments demonstrated that controller-owned state, deterministic verification and targeted independent supervision can coexist with persistent agent reasoning. However, increasing architectural complexity did not consistently improve performance. The best supervised run matched the autonomous baseline at higher resource consumption.
+The project explored increasingly sophisticated methods for controlling engineering agents, from deterministic tools to persistent sessions and independent supervision.
 
-The most important lesson is that deterministic components must support engineering problem solving rather than make internal workflow completion an end in itself. Reliable agents require correct source selection, transparent dependencies, proportional verification and enough time to produce usable deliverables.
+The original autonomous baseline remained the strongest observed balance of accuracy and resource efficiency among the highest-scoring runs. The lightweight hybrid approach achieved a near-best score considerably faster. More complex architectures improved the mechanisms available for traceability and verification but introduced additional failure modes and did not demonstrate consistent benchmark improvement.
+
+The central finding is that architectural complexity is not a substitute for effective reasoning and task completion. Verification should support an agent's ability to solve the problem, rather than become an end in itself.
+
+## Project Links
+
+**Source repository:** https://github.com/Megh-Patel/Agent_harness-ple.git
+
+
+The repository preserves the experimental implementation. The historical benchmark results describe the corresponding evaluated configurations; the linked experimental code is not necessarily the exact image that produced the reported scores.
 
 ## AI Assistance
 
-Generative AI was used to assist with development,
-documentation, and cover image creation.
-Evaluation results are based on actual benchmark runs.
+Generative AI assisted with implementation, debugging, documentation and cover image creation. Reported evaluation outcomes are based on actual benchmark runs, and hypothetical examples are used only to illustrate architectural limitations.
